@@ -6,6 +6,10 @@
 # Created - 2026.02.10
 # Revised - 2026.03.04 -- WhiteboxTool Issues on TACC
 # Revised - 2026.06.04 -- D4 Issues
+# Revised - 2026.11.22 -- NextGen pipeline brought up to the huc_12 branch:
+#                         stability checks / run limits / run log (02),
+#                         stability layers in the netCDF (03), upscale to
+#                         high resolution terrain (05) and PMTiles (06)
 # ************************************************************
 
 
@@ -22,6 +26,8 @@ from prepare_input_layers_01 import fn_prepare_input_layers_01
 from run_lisflood_02 import fn_run_lisflood_02
 from build_netcdf_03 import fn_build_netcdf_03
 from heal_netcdf_04 import fn_heal_netcdf_04
+from upscale_netcdf_05 import fn_upscale_netcdf_05
+from build_pmtiles_06 import fn_build_pmtiles_06
 # ************************************************************
 
 
@@ -93,6 +99,14 @@ def fn_lisflood2fim_00(str_global_config_file_path,
     fn_heal_netcdf_04(str_global_config_file_path,
                       str_local_config_file_path,
                       b_print_output)
+
+    fn_upscale_netcdf_05(str_global_config_file_path,
+                         str_local_config_file_path,
+                         b_print_output)
+
+    fn_build_pmtiles_06(str_global_config_file_path,
+                        str_local_config_file_path,
+                        b_print_output)
     
 # ----------------
 
