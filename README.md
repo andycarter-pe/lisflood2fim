@@ -25,15 +25,14 @@ docker build -t lisflood2fim .
 ## Docker Container
 For convience, a container has been pre-built and pushed to DockerHub.  To pull this container to your machine...
 ```
-docker pull civileng127/lisflood2fim:20260611
+docker pull civileng127/lisflood2fim:20261224_main
 ```
-Note: the `20260611` image predates steps 05 and 06; rebuild the image from this branch to get them.
 
 Run the containers demo: Note '/mnt/e/lisflood_dump' is the local directory where output will be saved
 ```
 docker run -it \
 -v /mnt/e/lisflood_dump:/mnt \
-civileng127/lisflood2fim:20260611 \
+civileng127/lisflood2fim:20261224_main \
 bash -c "source /opt/miniconda/etc/profile.d/conda.sh && conda activate geo && cd /mnt && python /app/lisflood2fim/src/lisflood2fim_00.py"
 ```
 
@@ -50,16 +49,6 @@ bash -c "source /opt/miniconda/etc/profile.d/conda.sh && conda activate geo && c
 | 06 | `build_pmtiles_06.py` -- one Terrarium raster PMTiles per intensity, plus `catalog.json` | `06_pmtiles` |
 
 Step 01 deletes folders `02` to `06` from any earlier run of the same catchment.
-
-## Stability of each run
-Each run is checked for steady state from its LISFLOOD `.mass` file: outflow must be within `min_Qout_ratio` to `max_Qout_ratio` of the net rain applied, and its rolling relative change must be below `max_rolling_avg_stability`. A run that fails is re-run once from the previous run's depths (`[lisflood_timeouts] startfile_mode`). If it still fails and `accept_unstable_runs = True`, the end of the run is used and the layer is flagged as unstable.
-
-The result is kept with the output:
-- `02_lisflood_input/<catchment>_run_log.csv` -- one row per intensity
-- netCDF variables `stable_flag` (1 stable, 0 unstable, -1 unknown), `time_to_stable`, `sim_time` and `qout_ratio_final`, and the global attribute `08_unstable_intensities`
-- `stable_flag` of each layer in the PMTiles metadata and `catalog.json`
-
-Run time limits (simulated hours, a wall-clock budget, and a hard kill timeout) are set in `[lisflood_timeouts]`.
 
 ## Viewers
 Two browser map viewers are in `src/viewers`. Both have a slider through every rainfall intensity, the depth under the cursor, a rating curve (depth vs. rainfall intensity, with a log option) at any clicked point, a flag on unstable runs, and an optional FEMA NFHL flood zone overlay. Both need internet access for the basemap and the map libraries.
@@ -78,12 +67,3 @@ pip install pmtiles
 python src/viewers/view_pmtiles.py -i <out_root_folder>/<catchment>/06_pmtiles
 ```
 The viewer opens at http://localhost:8080/ (use `-p` for another port). Use `-i <out_root_folder>` to list every catchment in that folder.
-
-### PMTiles in QGIS or a web map
-The tiles are Terrarium-encoded depth in meters (dry cells are transparent) and can be used directly in MapLibre. GDAL / QGIS cannot open raster PMTiles, but `view_pmtiles.py` also serves them as XYZ tiles. While it is running, add an XYZ connection in QGIS with zoom 3 to 15 and Interpretation set to "Terrarium Terrain RGB":
-```
-http://localhost:8080/tiles/<file name without .pmtiles>/{z}/{x}/{y}.png
-```
-
-## Configuration
-New sections in the global config (see `config/demo_global_config.ini` for every option): `[whitebox]`, `[lisflood_timeouts]`, `[upscale]` and `[pmtiles]`, plus `num_unchecked_runs` and `accept_unstable_runs` in `[stable_run_paramters]`. `[upscale] clip_to_catchment = True` clips steps 05 and 06 to the target divide instead of the whole LISFLOOD domain (catchment plus lateral watersheds).
