@@ -1,0 +1,612 @@
+<!DOCTYPE html>
+<!--
+  LISFLOOD-FP to FIM
+  Utility - view_netcdf
+
+  Drag and drop viewer for the depth netCDF files of steps 03, 04 and 05
+  (depth[intensity, y, x]).  Open this file in a browser; no Python or server
+  is needed.  The netCDF files are read on this computer and are not uploaded.
+  Internet access is needed for the basemap and for Leaflet, proj4js and h5wasm.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LISFLOOD2FIM NetCDF Viewer</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+  integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Montserrat:wght@900&display=swap">
+<style>
+* { box-sizing:border-box; margin:0; padding:0; }
+body { font-family:Arial,Helvetica,sans-serif; background:#1a1a2e; color:#e0e0e0; display:flex; flex-direction:column; height:100vh; height:100dvh; overflow:hidden; }
+.hidden { display:none !important; }
+
+/* header / title bar / footer */
+#header { background:#1E1E1E; box-shadow:0 2px 8px rgba(0,0,0,.25); padding:0 20px; display:flex; align-items:center; flex-shrink:0; height:70px; z-index:1000; }
+#brand { font-family:'Montserrat',Arial,sans-serif; font-weight:900; font-size:32px; letter-spacing:-.03em; line-height:1; white-space:nowrap; text-shadow:1px 1px 3px #000; padding-right:20px; border-right:1px solid #333; }
+#brand .g { color:#AEDC2A; } #brand .b { color:#1CA3EC; }
+#header p { padding-left:20px; font-size:17px; font-weight:600; color:#fff; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+#title-bar { background:#2a5278; border-bottom:1px solid #3d6b8e; padding:0 20px; height:40px; display:flex; align-items:center; gap:14px; flex-shrink:0; }
+#title-bar h2 { font-size:15px; font-weight:600; color:#fff; white-space:nowrap; }
+#active { font-size:13px; color:#a8c8e0; border-left:1px solid rgba(255,255,255,.2); padding-left:14px; margin-left:auto; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+#active strong { color:#fff; }
+#side-toggle { flex:none; width:30px; height:30px; display:grid; place-items:center; background:transparent; border:1px solid rgba(255,255,255,.28); border-radius:5px; color:#fff; cursor:pointer; }
+#side-toggle:hover { background:rgba(255,255,255,.12); }
+#footer { background:#1E1E1E; min-height:70px; display:flex; align-items:center; gap:16px; padding:8px 20px; flex-shrink:0; }
+#footer img { max-height:50px; width:auto; display:block; }
+#footer .copy { font-size:.92rem; color:#fff; line-height:1.4; }
+#footer a { color:#1CA3EC; text-decoration:none; } #footer a:hover { text-decoration:underline; }
+#footer .grant { display:block; font-size:.72rem; color:#8aa6bf; margin-top:2px; }
+
+/* sidebar */
+#app { flex:1; display:flex; min-height:0; position:relative; overflow:hidden; }
+#side { width:270px; flex-shrink:0; height:100%; overflow-y:auto; background:#1E1E1E; border-right:1px solid #3d6b8e; display:flex; flex-direction:column; transition:margin-left .22s ease; }
+body.collapsed #side { margin-left:-270px; visibility:hidden; }
+.sec { padding:11px 12px; border-bottom:1px solid #2a2a3a; }
+.label { font-size:10px; font-weight:400; color:#a8c8e0; text-transform:uppercase; letter-spacing:.08em; text-align:center; padding-bottom:4px; border-bottom:1px solid #3d6b8e; margin-bottom:6px; }
+.bm-btn { display:block; width:100%; background:transparent; border:1px solid transparent; border-radius:3px; cursor:pointer; color:#cdd8e0; font-size:12px; font-family:'Segoe UI',Arial,sans-serif; text-align:left; padding:4px 8px; margin-bottom:2px; }
+.bm-btn:hover { background:rgba(255,255,255,.1); color:#fff; }
+.bm-btn.active { background:#2980b9; border-color:#1CA3EC; color:#fff; font-weight:600; }
+.readout { display:flex; align-items:center; gap:11px; margin-bottom:10px; }
+.play { flex:none; width:38px; height:38px; border-radius:50%; border:1px solid #1CA3EC; background:#16222d; color:#7cd0f5; cursor:pointer; display:grid; place-items:center; }
+.play:hover { background:#1d3444; }
+.big { font-family:'Courier New',monospace; font-size:24px; font-weight:700; line-height:1; color:#fff; }
+.big small { font-size:12px; color:#a8c8e0; font-weight:400; margin-left:4px; }
+.subval { font-family:'Courier New',monospace; font-size:11px; color:#8aa6bf; margin-top:4px; }
+.field { margin-top:12px; }
+.flabel { display:flex; justify-content:space-between; align-items:baseline; font-size:11.5px; color:#a8c8e0; margin-bottom:7px; }
+.flabel b { font-family:'Courier New',monospace; font-weight:600; color:#fff; }
+input[type=range] { -webkit-appearance:none; appearance:none; display:block; width:100%; height:4px; background:#2f3a4a; border-radius:3px; }
+input[type=range]::-webkit-slider-thumb { -webkit-appearance:none; width:15px; height:15px; border-radius:50%; background:#1CA3EC; cursor:pointer; border:2px solid #1E1E1E; }
+input[type=range]::-moz-range-thumb { width:12px; height:12px; border-radius:50%; background:#1CA3EC; cursor:pointer; border:2px solid #1E1E1E; }
+.ticks-h { display:flex; justify-content:space-between; margin-top:9px; padding:0 7px; height:7px; }
+.ticks-h i { width:1px; height:5px; background:#3d6b8e; }
+.ticks-h i.on { background:#1CA3EC; height:7px; } .ticks-h i.u { background:#ff8c1a; width:2px; } .ticks-h i.u.on { background:#ffb04d; }
+.unst { color:#ff9f3d; font-weight:600; }
+.steplabel { font-family:'Courier New',monospace; font-size:10.5px; color:#8aa6bf; text-align:right; margin-top:6px; }
+#rampbar { width:100%; height:14px; border-radius:4px; border:1px solid #2a2a3a; }
+.ticks-v { display:flex; justify-content:space-between; font-family:'Courier New',monospace; font-size:10.5px; color:#a8c8e0; margin-top:6px; }
+details.sec { padding:0; }
+details summary { list-style:none; cursor:pointer; padding:11px 12px; font-size:10px; color:#a8c8e0; text-transform:uppercase; letter-spacing:.08em; text-align:center; }
+details summary::-webkit-details-marker { display:none; }
+details summary::before { content:'\25B8'; margin-right:6px; } details[open] summary::before { content:'\25BE'; }
+details summary:hover { color:#fff; }
+.dbody { padding:10px 12px 12px; border-top:1px solid #3d6b8e; }
+#cat { width:100%; background:#16222d; color:#e0e0e0; border:1px solid #3d6b8e; border-radius:4px; padding:6px; font-size:12px; margin-bottom:8px; }
+.meta { display:grid; grid-template-columns:auto 1fr; gap:4px 10px; font-size:11.5px; }
+.meta dt { color:#8aa6bf; } .meta dd { font-family:'Courier New',monospace; text-align:right; overflow-wrap:anywhere; }
+.chk { display:flex; align-items:center; gap:8px; font-size:12px; color:#cdd8e0; cursor:pointer; user-select:none; }
+.chk input { accent-color:#38bdf8; width:14px; height:14px; cursor:pointer; }
+.nfhl-sw { width:12px; height:12px; border-radius:2px; border:2px solid #ff00ff; flex:none; }
+.nfhl-legend { display:flex; flex-wrap:wrap; gap:4px 12px; font-size:10.5px; color:#a8c8e0; margin:6px 0 0 22px; }
+.nfhl-legend.off { opacity:.45; }
+.nfhl-legend i { display:inline-block; width:16px; height:0; margin-right:4px; vertical-align:3px; border-top:2px solid; }
+.nfhl-legend i.fw { height:10px; border:1px solid #ff3b30; vertical-align:-1px; background:repeating-linear-gradient(45deg,#ff3b30 0 1.5px,transparent 1.5px 4px); }
+.note { font-size:11px; color:#8aa6bf; margin-top:6px; line-height:1.35; } .note.warn { color:#ff9f3d; }
+#telem { margin-top:auto; padding:12px; border-top:1px solid #3d6b8e; background:#171724; font-family:'Courier New',monospace; min-height:80px; }
+#telem .lab { font-family:Arial,sans-serif; font-size:11px; color:#8aa6bf; margin-bottom:4px; }
+#t-depth { font-size:16px; color:#7cd0f5; font-weight:700; } #t-depth.dry { color:#8aa6bf; font-size:13px; font-weight:400; }
+#t-ll { color:#a8c8e0; font-size:11px; margin-top:4px; }
+
+/* map */
+#mapwrap { flex:1; position:relative; min-width:0; }
+#map { position:absolute; inset:0; background:#232326; font:inherit; }
+.depth canvas { image-rendering:pixelated; }
+.leaflet-container .leaflet-control-attribution { font-size:10px; }
+#zoomcat { position:absolute; top:10px; right:54px; z-index:700; background:rgba(22,34,45,.92); color:#a8c8e0; border:1px solid #3d6b8e; border-radius:4px; font-size:11px; padding:6px 10px; cursor:pointer; box-shadow:0 2px 8px rgba(0,0,0,.4); }
+#zoomcat:hover { color:#fff; border-color:#1CA3EC; }
+.px-marker { border:2px solid #ffd400; border-radius:2px; box-shadow:0 0 0 1px #000,0 0 6px rgba(0,0,0,.7); }
+#mini { position:absolute; left:50%; transform:translateX(-50%); bottom:10px; z-index:560; display:flex; align-items:center; gap:10px; background:rgba(22,34,45,.95); border:1px solid #3d6b8e; border-radius:12px; padding:7px 12px; width:min(460px,calc(100% - 20px)); }
+body:not(.collapsed) #mini { display:none; }
+#mini b { font-family:'Courier New',monospace; color:#fff; font-size:15px; white-space:nowrap; }
+body.collapsed .leaflet-bottom { bottom:58px; } body.collapsed #rc { bottom:98px; }
+
+/* rating-curve inset */
+#rc { position:absolute; left:10px; bottom:56px; z-index:750; width:595px; max-width:calc(100% - 20px); background:rgba(30,30,30,.94); border:1px solid #3d6b8e; border-radius:6px; box-shadow:0 6px 24px rgba(0,0,0,.5); }
+#drop { position:absolute; inset:0; z-index:800; display:grid; place-items:center; padding:20px; background:rgba(26,26,46,.72); }
+#drop .box { width:min(520px,100%); text-align:center; padding:36px 28px; border:2px dashed #3d6b8e; border-radius:10px; background:#1E1E1E; }
+#drop.over .box { border-color:#AEDC2A; background:#20301f; }
+#drop h3 { font-size:20px; color:#fff; margin-bottom:8px; } #drop p { font-size:13px; line-height:1.5; color:#a8c8e0; }
+.btn { background:#22304a; color:#7cd0f5; border:1px solid #3d6b8e; border-radius:5px; padding:8px 14px; font:600 13px Arial,sans-serif; cursor:pointer; } .btn:hover { border-color:#1CA3EC; color:#fff; }
+#drop .btn { margin:16px 0; }
+#msg { position:absolute; left:50%; top:12px; transform:translateX(-50%); z-index:850; max-width:min(520px,calc(100% - 24px)); background:#3a1d12; color:#ffd9b8; border:1px solid #ff8c1a; border-radius:5px; padding:9px 12px; font-size:13px; line-height:1.4; white-space:pre-line; cursor:pointer; }
+#spin { position:absolute; left:50%; top:50%; margin:-23px; z-index:840; width:46px; height:46px; border-radius:50%; border:4px solid rgba(28,163,236,.25); border-top-color:#1CA3EC; animation:spin .8s linear infinite; pointer-events:none; }
+@keyframes spin { to { transform:rotate(360deg); } }
+body.empty #side .needs { opacity:.4; pointer-events:none; } body.empty #zoomcat, body.empty #mini { display:none; }
+#rc-head { display:flex; align-items:center; gap:12px; padding:10px 12px 9px 18px; border-bottom:1px solid #2a2a3a; }
+#rc-head .t { font-size:18px; font-weight:600; color:#fff; flex:1; min-width:0; }
+#rc-head .t span { display:block; font-family:'Courier New',monospace; font-size:13px; font-weight:400; color:#8aa6bf; margin-top:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+#rc-log { display:flex; align-items:center; gap:6px; font-size:13px; color:#a8c8e0; cursor:pointer; user-select:none; }
+#rc-log input { accent-color:#ffd400; width:14px; height:14px; }
+#rc-close { width:36px; height:36px; border:1px solid transparent; border-radius:4px; background:transparent; color:#a8c8e0; font-size:26px; line-height:1; cursor:pointer; }
+#rc-close:hover { background:rgba(255,255,255,.1); color:#fff; border-color:#3d6b8e; }
+#rc svg { display:block; width:100%; height:auto; max-height:46vh; }
+#rc .axis { stroke:#3d6b8e; } #rc .grid { stroke:#2a2a3a; }
+#rc .tick { fill:#8aa6bf; font-size:10px; font-family:'Courier New',monospace; } #rc .alab { fill:#a8c8e0; font-size:10.5px; }
+#rc .curve { fill:none; stroke:#1CA3EC; stroke-width:2; }
+#rc .minline { stroke:#ffc23d; stroke-dasharray:4 3; opacity:.8; }
+#rc .pt { fill:#16222d; stroke:#1CA3EC; stroke-width:1.6; }
+#rc .pt.dry { stroke:#5d6b7a; } #rc .pt.u { stroke:#ff8c1a; stroke-dasharray:2 1.5; } #rc .pt.on { fill:#ffd400; stroke:#ffd400; }
+#rc g[data-i] { cursor:pointer; } #rc g[data-i]:hover .pt:not(.on) { fill:#1CA3EC; } #rc .hit { fill:transparent; }
+#rc-tip { padding:0 18px 12px; font-family:'Courier New',monospace; font-size:15px; color:#a8c8e0; min-height:29px; } #rc-tip b { color:#fff; }
+button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible { outline:2px solid #ffd400; outline-offset:2px; }
+@media (max-width:900px) { #header p { display:none; } #brand { border:0; padding:0; font-size:clamp(17px,5vw,32px); } }
+@media (max-width:700px) { #header { height:52px; } #title-bar { padding:0 12px; } #title-bar h2 { display:none; } #side { position:absolute; z-index:900; left:0; } #footer { padding:6px 12px; } #footer .copy { font-size:.75rem; } #footer .grant { font-size:.65rem; } }
+</style>
+</head>
+<body class="empty">
+<div id="header">
+  <h1 id="brand"><span class="g">LISFLOOD2FIM</span> <span class="b">NetCDF Viewer</span></h1>
+  <p>Flood depth per rainfall intensity</p>
+</div>
+<div id="title-bar">
+  <button id="side-toggle" aria-label="Show or hide the side panel" aria-expanded="true" title="Show / hide panel"><svg width="16" height="16" viewBox="0 0 16 16" stroke="currentColor" stroke-width="2"><path d="M2 4h12M2 8h12M2 12h12"/></svg></button>
+  <h2>Inundation Depth Viewer</h2>
+  <div id="active">No file loaded</div>
+</div>
+<div id="app">
+  <aside id="side">
+    <div class="sec"><h3 class="label">Basemap</h3><div id="bases"></div></div>
+    <div class="sec needs">
+      <h3 class="label">Rainfall Intensity</h3>
+      <div class="readout">
+        <button class="play" aria-label="Play"></button>
+        <div><div class="big"><span id="r-in"></span><small>in/hr</small></div><div class="subval"><span id="r-mm"></span> mm/hr</div></div>
+      </div>
+      <input class="lev" id="islider" type="range" min="0" step="1" aria-label="Rainfall intensity level">
+      <div class="ticks-h" id="iticks"></div>
+      <div class="steplabel">level <b id="r-step"></b> / <span id="r-total"></span> <span id="r-stab" class="unst"></span></div>
+    </div>
+    <div class="sec needs">
+      <h3 class="label">Depth (ft)</h3>
+      <div id="rampbar"></div>
+      <div class="ticks-v"><b>0.0</b><span>2.5</span><span>5.0</span><span>7.5</span><b>10.0+</b></div>
+      <div class="field"><div class="flabel"><label for="mindepth">Minimum shown depth</label><b><span id="r-min">0.1</span> ft</b></div>
+        <input id="mindepth" type="range" min="0.1" max="5" step="0.1" value="0.1"></div>
+      <div class="field"><div class="flabel"><label for="opacity">Opacity</label><b><span id="r-op">85</span>%</b></div>
+        <input id="opacity" type="range" min="0" max="100" step="1" value="85"></div>
+    </div>
+    <details class="sec" open>
+      <summary>NetCDF files</summary>
+      <div class="dbody">
+        <select id="cat" class="hidden" aria-label="NetCDF file"></select>
+        <dl class="meta"><dt>Catchment</dt><dd id="m-id">&mdash;</dd><dt>File</dt><dd id="m-f">&mdash;</dd><dt>Grid</dt><dd id="m-g">&mdash;</dd><dt>Projection</dt><dd id="m-p">&mdash;</dd><dt>Intensities</dt><dd id="m-n">&mdash;</dd><dt>Unstable runs</dt><dd id="m-u">&mdash;</dd></dl>
+        <button class="btn" id="add" style="width:100%;margin-top:10px">Add files&hellip;</button>
+        <input type="file" id="file" accept=".nc,.nc4,.h5" multiple class="hidden">
+      </div>
+    </details>
+    <details class="sec">
+      <summary>FEMA flood zones</summary>
+      <div class="dbody">
+        <label class="chk"><input type="checkbox" id="nfhl-chk"><span class="nfhl-sw"></span><span>NFHL flood hazard zones</span></label>
+        <div class="nfhl-legend off" id="nfhl-legend"><span><i style="border-color:#ff00ff"></i>1% (SFHA)</span><span><i class="fw"></i>floodway</span><span><i style="border-color:#ffa500;border-top-style:dashed"></i>0.2% / shaded X</span><span><i style="border-color:#ffeb3b;border-top-style:dotted"></i>D</span></div>
+        <div class="note" id="nfhl-note"></div>
+      </div>
+    </details>
+    <div id="telem"><div class="lab">Sampled depth</div><div id="t-depth" class="dry">move over the map</div><div id="t-ll"></div></div>
+  </aside>
+  <div id="mapwrap">
+    <div id="map"></div>
+    <button id="zoomcat">Zoom to grid</button>
+    <div id="mini"><button class="play" aria-label="Play"></button><b><span id="mini-in"></span> in/hr</b><input class="lev" type="range" min="0" step="1" aria-label="Rainfall intensity level"></div>
+    <div id="drop"><div class="box"><h3>Drop netCDF files here</h3>
+      <p>Depth netCDFs from <b>03_depth_nc</b>, <b>04_healed_depth_nc</b> or <b>05_upscaled_depth_nc</b>. You can drop several.</p>
+      <button class="btn" id="pick">Choose files&hellip;</button>
+      <p>Files are read on this computer. Nothing is uploaded.</p></div></div>
+    <div id="spin" class="hidden"></div>
+    <div id="msg" class="hidden" role="alert" title="Click to dismiss"></div>
+    <div id="rc" class="hidden" role="dialog" aria-label="Rating curve">
+      <div id="rc-head"><div class="t">Rating curve<span id="rc-sub"></span></div>
+        <label id="rc-log"><input type="checkbox" id="logx"> log x</label>
+        <button id="rc-close" aria-label="Close rating curve" title="Close (Esc)">&times;</button></div>
+      <svg id="rc-svg" viewBox="0 0 340 210"></svg>
+      <div id="rc-tip"></div>
+    </div>
+  </div>
+</div>
+<div id="footer">
+  <a href="https://cwe.engr.utexas.edu/" target="_blank" rel="noopener"><img src="https://wilcoflood.org/images/cwe_logo.png" alt="Center for Water and the Environment" onerror="this.parentNode.remove()"></a>
+  <span class="copy">&copy; 2026 &mdash; Developed by the <a href="https://cwe.engr.utexas.edu/" target="_blank" rel="noopener">Center for Water and the Environment</a>, The University of Texas at Austin
+  <span class="grant">Developed in support of the National Weather Service (Research Project NA22NWS4320003 / A25-0366-S018)</span></span>
+</div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+  integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+<script src="https://cdn.jsdelivr.net/npm/proj4@2.23.0/dist/proj4.js"
+  integrity="sha384-KGba/0m6kKhwuERvWz69nrarKaRxkcEwit9R9pqp5+lKuLqW7TQDkWhbqEMCvo9/" crossorigin=""></script>
+<script>
+const $ = id => document.getElementById(id);
+const all = q => document.querySelectorAll(q);
+const FT = 3.280839895, MAX_FT = 10;
+const RAMP = [[0,'#eaf7fb'],[.14,'#a9e0ef'],[.34,'#57b8e0'],[.55,'#2f7fc4'],[.76,'#2b4ea0'],[1,'#22246e']];
+let cat = null, layer, map, grid = null, level = 0, minFt = 0.1, rc = null, marker = null, ptSeq = 0, lastLL = null, playTimer = null;
+
+const LUT = (() => {
+  const c = document.createElement('canvas'); c.width = 256; c.height = 1;
+  const g = c.getContext('2d'), gr = g.createLinearGradient(0, 0, 256, 0);
+  RAMP.forEach(s => gr.addColorStop(s[0], s[1]));
+  g.fillStyle = gr; g.fillRect(0, 0, 256, 1);
+  return g.getImageData(0, 0, 256, 1).data;
+})();
+
+// ---- worker: reads the netCDF4 (HDF5) files with h5wasm, off the page thread ----
+const H5_URL = 'https://cdn.jsdelivr.net/npm/h5wasm@0.11.1/dist/iife/h5wasm.js';
+const H5_SRI = 'sha384-3zqd15Oy+8tGTznLml3elSkIET1G20CdHHeh9zx+3mmp8RTb9I5VhG/keexXjetu';
+function workerMain() {
+  const files = [];
+  let FS;
+  const attr = (o, k) => { const a = o.attrs[k]; if (!a) return null; const v = a.value; return v != null && typeof v === 'object' && v.length === 1 ? v[0] : v; };
+  const nums = d => Array.from(d.value, Number);
+  const ops = {
+    async init() { FS = (await h5wasm.ready).FS; },
+    async open({ file }) {
+      const m = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+      if (m[0] === 67 && m[1] === 68 && m[2] === 70) throw new Error('this is an older netCDF3 file; only netCDF4 is supported');
+      if (!(m[0] === 137 && m[1] === 72 && m[2] === 68 && m[3] === 70)) throw new Error('this is not a netCDF4 file');
+      const dir = '/f' + files.length;
+      files.push(null);                                    // keeps mount names unique, even after a failure
+      FS.mkdir(dir); FS.mount(FS.filesystems.WORKERFS, { files: [file] }, dir);   // read in place, not copied to memory
+      const f = new h5wasm.File(dir + '/' + file.name, 'r'), keys = f.keys();
+      for (const k of ['intensity', 'x', 'y']) if (!keys.includes(k)) throw new Error('it has no "' + k + '" coordinate');
+      const inten = nums(f.get('intensity')), x = nums(f.get('x')), y = nums(f.get('y')), dims = [inten.length, y.length, x.length];
+      const isStack = k => { const s = f.get(k).shape; return s && s.length === 3 && s.every((n, i) => n === dims[i]); };
+      const name = keys.includes('depth') && isStack('depth') ? 'depth' : null;
+      if (!name) throw new Error('it has no depth variable with dimensions (intensity, y, x)');
+      if (x.length < 2 || y.length < 2) throw new Error('the grid is too small');
+      const srs = keys.includes('spatial_ref') ? f.get('spatial_ref') : null;
+      const wkt = srs && (attr(srs, 'crs_wkt') || attr(srs, 'spatial_ref'));
+      const units = String(attr(f.get('intensity'), 'units') || 'mm h-1');
+      const id = files.length - 1;
+      files[id] = { ds: f.get(name), ny: y.length, nx: x.length, n: inten.length };
+      return { id, file: file.name, cat: attr(f, '00_stream_id'), wkt: wkt || null, nx: x.length, ny: y.length,
+        x0: x[0], y0: y[0], dx: (x[x.length - 1] - x[0]) / (x.length - 1), dy: (y[y.length - 1] - y[0]) / (y.length - 1),
+        in_hr: inten.map(v => /^\s*in/i.test(units) ? v : v / 25.4),
+        stable: keys.includes('stable_flag') ? nums(f.get('stable_flag')) : inten.map(() => -1) };
+    },
+    // one intensity layer (dry = 0), plus 2 x 2 means for zoomed-out views as in build_pmtiles_06
+    level({ id, i }) {
+      const f = files[id], raw = f.ds.slice([[i, i + 1], [], []]);
+      const a = raw instanceof Float32Array ? raw : Float32Array.from(raw);
+      for (let k = 0; k < a.length; k++) if (!(a[k] > 0 && a[k] < 1e5)) a[k] = 0;
+      const mips = [{ a, nx: f.nx, ny: f.ny }];
+      while (Math.max(mips[mips.length - 1].nx, mips[mips.length - 1].ny) > 64) {
+        const p = mips[mips.length - 1], nx = Math.ceil(p.nx / 2), ny = Math.ceil(p.ny / 2), o = new Float32Array(nx * ny);
+        for (let r = 0, k = 0; r < p.ny; r++) for (let c = 0, q = (r >> 1) * nx; c < p.nx; c++, k++) o[q + (c >> 1)] += p.a[k] / 4;
+        mips.push({ a: o, nx, ny });
+      }
+      return mips;
+    },
+    point({ id, r, c }) { return Array.from(files[id].ds.slice([[], [r, r + 1], [c, c + 1]]), v => v > 0 && v < 1e5 ? v : 0); }
+  };
+  let chain = Promise.resolve();
+  onmessage = e => { chain = chain.then(async () => {
+    const { q, op, arg } = e.data;
+    try { const out = await ops[op](arg); postMessage({ q, out }, op === 'level' ? out.map(m => m.a.buffer) : []); }
+    catch (err) { postMessage({ q, err: String(err && err.message || err) }); }
+  }); };
+}
+let worker = null, qid = 0;
+const waiting = new Map();
+function ask(op, arg) { return new Promise((ok, no) => { waiting.set(++qid, [ok, no]); worker.postMessage({ q: qid, op, arg }); }); }
+let ready = null;
+function startWorker() {
+  return ready = ready || (async () => {
+    let r;
+    try { r = await fetch(H5_URL, { integrity: H5_SRI }); if (!r.ok) throw 0; }
+    catch (e) { ready = null; throw new Error('the netCDF reader could not be downloaded; check the internet connection'); }
+    // library and worker code in one script: a page opened from disk can't import a second one
+    const js = new Blob([await r.blob(), '\n;(' + workerMain + ')();'], { type: 'text/javascript' });
+    worker = new Worker(URL.createObjectURL(js));
+    worker.onmessage = e => { const p = waiting.get(e.data.q); waiting.delete(e.data.q); if (e.data.err != null) p[1](new Error(e.data.err)); else p[0](e.data.out); };
+    await ask('init');
+  })();
+}
+
+// ---- projection of the grid; without a CRS assume Conus Albers, as the pipeline does ----
+const ALBERS = '+proj=aea +lat_0=23 +lon_0=-96 +lat_1=29.5 +lat_2=45.5 +x_0=0 +y_0=0 +datum=NAD83 +units=m +no_defs';
+function gridCrs(wkt) {
+  if (!wkt) return { name: 'EPSG:5070 (assumed)', p: proj4(ALBERS) };
+  const m = /(?:AUTHORITY|ID)\["EPSG",\s*"?(\d+)"?\]\s*\]\s*$/.exec(wkt), code = m && m[1];
+  if (code === '5070') return { name: 'EPSG:5070', p: proj4(ALBERS) };
+  return { name: code ? 'EPSG:' + code : (/^\w+\["([^"]+)/.exec(wkt) || [])[1] || 'from file', p: proj4(wkt) };
+}
+// lon / lat -> fractional column / row of the full resolution grid
+function toCell(lng, lat) { const p = cat.crs.p.forward([lng, lat]); return [(p[0] - cat.x0) / cat.dx + 0.5, (p[1] - cat.y0) / cat.dy + 0.5]; }
+
+const DepthLayer = L.GridLayer.extend({
+  createTile(co) {
+    const cv = document.createElement('canvas'); cv.width = cv.height = 256;
+    this.paint(cv, co);
+    return cv;
+  },
+  paint(cv, co) {
+    const g = cv.getContext('2d');
+    if (!grid || grid.cat !== cat) { g.clearRect(0, 0, 256, 256); return; }
+    // project a 17 x 17 lattice, interpolate between (far below one cell of error)
+    const N = 16, S = 256 / N, cc = [], rr = [];
+    for (let j = 0; j <= N; j++) for (let i = 0; i <= N; i++) {
+      const ll = map.unproject([co.x * 256 + i * S, co.y * 256 + j * S], co.z), q = toCell(ll.lng, ll.lat);
+      cc.push(q[0]); rr.push(q[1]);
+    }
+    const perPx = Math.hypot(cc[1] - cc[0], rr[1] - rr[0]) / S;                 // grid cells per screen pixel
+    const m = Math.max(0, Math.min(grid.mips.length - 1, Math.round(Math.log2(perPx)))), { a, nx, ny } = grid.mips[m], f = 2 ** m;
+    const im = g.createImageData(256, 256), o = im.data, minM = minFt / FT, k0 = 255 * FT / MAX_FT;
+    for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+      const p = j * (N + 1) + i, q = p + N + 1;
+      for (let v = 0; v < S; v++) {
+        const t = (v + 0.5) / S, cl = cc[p] + (cc[q] - cc[p]) * t, cr = cc[p + 1] + (cc[q + 1] - cc[p + 1]) * t,
+          rl = rr[p] + (rr[q] - rr[p]) * t, rh = rr[p + 1] + (rr[q + 1] - rr[p + 1]) * t;
+        for (let u = 0, w = ((j * S + v) * 256 + i * S) * 4; u < S; u++, w += 4) {
+          const s = (u + 0.5) / S, c = Math.floor((cl + (cr - cl) * s) / f), r = Math.floor((rl + (rh - rl) * s) / f);
+          if (c < 0 || r < 0 || c >= nx || r >= ny) continue;
+          const d = a[r * nx + c];
+          if (d <= 0 || d < minM) continue;
+          const k = Math.min(255, Math.round(d * k0)) * 4;
+          o[w] = LUT[k]; o[w + 1] = LUT[k + 1]; o[w + 2] = LUT[k + 2]; o[w + 3] = 255;
+        }
+      }
+    }
+    g.putImageData(im, 0, 0);
+  },
+  repaint() { for (const t of Object.values(this._tiles)) this.paint(t.el, t.coords); }
+});
+
+// ---- layers: only the newest request is read; recent ones are kept in memory ----
+const kept = new Map();
+let want = null, pumping = false;
+async function pump() {
+  if (pumping) return;
+  pumping = true;
+  const spin = setTimeout(() => $('spin').classList.remove('hidden'), 150);
+  try {
+    while (want && !(grid && grid.key === want.key)) {
+      const w = want;
+      let g = kept.get(w.key);
+      if (!g) {
+        const mips = await ask('level', { id: w.cat.id, i: w.i });
+        g = { key: w.key, cat: w.cat, mips };
+      }
+      kept.delete(w.key); kept.set(w.key, g);
+      let cells = 0; for (const v of kept.values()) cells += v.mips[0].a.length;
+      for (const [k, v] of kept) { if (cells < 6e7 || k === w.key) break; kept.delete(k); cells -= v.mips[0].a.length; }
+      if (want === w) { grid = g; layer.repaint(); hover(); }
+    }
+  } catch (e) { want = null; stopPlay(); say('Could not read that layer: ' + e.message + '\nIf the file was changed or moved, drop it again.'); }
+  finally { clearTimeout(spin); $('spin').classList.add('hidden'); pumping = false; }
+}
+function showLevel() { want = { key: cat.id + '/' + level, cat, i: level }; pump(); }
+
+// depth (ft) under the cursor, from the full resolution grid; null while it loads
+function depthAt(ll) {
+  if (!grid || grid.key !== cat.id + '/' + level) return null;
+  const q = toCell(ll.lng, ll.lat), c = Math.floor(q[0]), r = Math.floor(q[1]);
+  return c < 0 || r < 0 || c >= cat.nx || r >= cat.ny ? 0 : grid.mips[0].a[r * cat.nx + c] * FT;
+}
+
+// ---- FEMA NFHL flood hazard zones: live ArcGIS map export, layer 28 ----
+// Outlines over the depth grid. Unshaded Zone X (minimal hazard) is not requested.
+const NFHL_URL = 'https://hazards.fema.gov/arcgis/rest/services/public/NFHL/MapServer/export', NFHL_MINZ = 10;
+const NFHL_LAYERS = (() => {
+  const ln = (color, width, style) => ({ type: 'esriSLS', style: style || 'esriSLSSolid', color, width });
+  const sym = (style, color, outline) => ({ type: 'simple', symbol: { type: 'esriSFS', style, color, outline } });
+  const hollow = o => sym('esriSFSNull', [0, 0, 0, 0], o);
+  // minScale / maxScale 0 lifts the service's 1:36k limit
+  const lyr = (id, where, renderer) => ({ id, source: { type: 'mapLayer', mapLayerId: 28 }, definitionExpression: where, minScale: 0, maxScale: 0, drawingInfo: { renderer, showLabels: false } });
+  return JSON.stringify([
+    lyr(101, "SFHA_TF = 'T'", hollow(ln([255, 0, 255, 255], 2.5))),
+    lyr(102, "FLD_ZONE = 'X' AND ZONE_SUBTY IS NOT NULL AND ZONE_SUBTY <> 'AREA OF MINIMAL FLOOD HAZARD'", hollow(ln([255, 165, 0, 255], 2, 'esriSLSDash'))),
+    lyr(103, "FLD_ZONE = 'D'", hollow(ln([255, 235, 59, 255], 2, 'esriSLSDot'))),
+    lyr(104, "ZONE_SUBTY LIKE '%FLOODWAY%'", sym('esriSFSForwardDiagonal', [255, 59, 48, 255], ln([255, 59, 48, 255], 1)))]);
+})();
+const NfhlLayer = L.TileLayer.extend({
+  getTileUrl(co) {
+    const w = 40075016.685578488 / 2 ** co.z * (this.getTileSize().x / 256), h = 20037508.342789244;
+    const box = [co.x * w - h, h - (co.y + 1) * w, (co.x + 1) * w - h, h - co.y * w];
+    return NFHL_URL + '?' + new URLSearchParams({ bbox: box.join(','), bboxSR: 3857, imageSR: 3857, size: '512,512', format: 'png32', transparent: true, dynamicLayers: NFHL_LAYERS, f: 'image' });
+  }
+});
+let nfhl = null, nfhlBad = false;
+function nfhlNote() {
+  const on = $('nfhl-chk').checked, far = on && map.getZoom() < NFHL_MINZ;
+  $('nfhl-note').textContent = far ? 'Zoom in to see flood zones.' : on && nfhlBad ? 'FEMA\u2019s map service is not responding for some of this view. Pan or zoom to retry.'
+    : 'Unshaded Zone X (minimal hazard) not shown. Source: FEMA National Flood Hazard Layer.';
+  $('nfhl-note').classList.toggle('warn', far || (on && nfhlBad));
+}
+function toggleNfhl(on) {
+  if (!nfhl) {
+    nfhl = new NfhlLayer('', { tileSize: 512, minZoom: NFHL_MINZ, maxZoom: 21, zIndex: 20, noWrap: true, updateWhenZooming: false, attribution: 'FEMA NFHL' });
+    nfhl.on('loading', () => { nfhlBad = false; nfhlNote(); });
+    nfhl.on('tileerror', () => { nfhlBad = true; nfhlNote(); });
+  }
+  if (on) nfhl.addTo(map); else nfhl.remove();
+  $('nfhl-legend').classList.toggle('off', !on); nfhlNote();
+}
+
+// ---- rating curve ----
+const RC_TIP = 'Click a point to load that intensity';
+function niceStep(range, target) { const raw = range / target, p = 10 ** Math.floor(Math.log10(raw)), m = raw / p; return (m < 1.5 ? 1 : m < 3 ? 2 : m < 7 ? 5 : 10) * p; }
+function svgEl(tag, a, parent, txt) { const n = document.createElementNS('http://www.w3.org/2000/svg', tag); for (const k in a) n.setAttribute(k, a[k]); if (txt != null) n.textContent = txt; parent.appendChild(n); return n; }
+
+function drawRating() {
+  if (!rc) return;
+  const svg = $('rc-svg'); svg.textContent = ''; $('rc-tip').textContent = RC_TIP;
+  const W = 340, H = 210, l = 46, r = 14, t = 12, b = 38, pw = W - l - r, ph = H - t - b, xs = cat.layers.map(d => d.in_hr), dep = rc.depths;
+  const xmin = Math.max(Math.min(...xs), 0.001), xmax0 = Math.max(...xs, 0.01);
+  let sx, xt = [];
+  if ($('logx').checked) {
+    const lo = Math.log(xmin), hi = Math.log(xmax0); sx = v => l + (Math.log(Math.max(v, xmin)) - lo) / (hi - lo || 1) * pw;
+    for (let e = -3; e <= 3; e++) for (const m of [1, 2, 5]) { const v = m * 10 ** e; if (v >= xmin * 0.999 && v <= xmax0 * 1.001) xt.push(v); }
+  } else {
+    const s = niceStep(xmax0, 5), xm = Math.ceil(xmax0 / s - 1e-9) * s; sx = v => l + v / xm * pw;
+    for (let v = 0; v <= xm + 1e-9; v += s) xt.push(v);
+  }
+  const dmax = Math.max(...dep, minFt, 0.5), ys = niceStep(dmax, 4), ymax = Math.ceil(dmax / ys - 1e-9) * ys, sy = d => t + ph - d / ymax * ph;
+  for (let v = 0; v <= ymax + 1e-9; v += ys) { svgEl('line', { x1: l, x2: l + pw, y1: sy(v), y2: sy(v), class: 'grid' }, svg); svgEl('text', { x: l - 6, y: sy(v) + 3.5, 'text-anchor': 'end', class: 'tick' }, svg, v.toFixed(ys < 1 ? 1 : 0)); }
+  xt.forEach(v => { svgEl('line', { x1: sx(v), x2: sx(v), y1: t, y2: t + ph, class: 'grid' }, svg); svgEl('text', { x: sx(v), y: t + ph + 13, 'text-anchor': 'middle', class: 'tick' }, svg, +v.toPrecision(2)); });
+  svgEl('line', { x1: l, x2: l, y1: t, y2: t + ph, class: 'axis' }, svg); svgEl('line', { x1: l, x2: l + pw, y1: t + ph, y2: t + ph, class: 'axis' }, svg);
+  svgEl('text', { x: 12, y: t + ph / 2, 'text-anchor': 'middle', class: 'alab', transform: `rotate(-90 12 ${t + ph / 2})` }, svg, 'Depth (ft)');
+  svgEl('text', { x: l + pw / 2, y: H - 6, 'text-anchor': 'middle', class: 'alab' }, svg, 'Rainfall intensity (in/hr)');
+  svgEl('line', { x1: l, x2: l + pw, y1: sy(minFt), y2: sy(minFt), class: 'minline' }, svg);
+  svgEl('polyline', { points: xs.map((v, i) => sx(v).toFixed(1) + ',' + sy(dep[i]).toFixed(1)).join(' '), class: 'curve' }, svg);
+  xs.forEach((v, i) => {
+    const g = svgEl('g', { 'data-i': i }, svg), c = { cx: sx(v), cy: sy(dep[i]) }, un = cat.layers[i].stable === 0;
+    svgEl('circle', { ...c, r: 4.2, class: 'pt' + (dep[i] > 0 ? '' : ' dry') + (un ? ' u' : '') + (i === level ? ' on' : '') }, g);
+    svgEl('circle', { ...c, r: 10, class: 'hit' }, g);
+    g.onmouseenter = () => { $('rc-tip').innerHTML = `<b>${v.toFixed(2)}</b> in/hr &middot; <b>${dep[i].toFixed(1)}</b> ft${dep[i] > 0 ? '' : ' (dry)'}${un ? ' &middot; <span class="unst">unstable</span>' : ''}`; };
+    g.onmouseleave = () => { $('rc-tip').textContent = RC_TIP; };
+    g.onclick = () => { stopPlay(); setLevel(i); };
+  });
+}
+function closeRating() { ptSeq++; rc = null; $('rc').classList.add('hidden'); if (marker) { marker.remove(); marker = null; } }
+async function pickPoint(ll) {
+  closeRating();
+  const seq = ptSeq;
+  marker = L.marker(ll, { interactive: false, keyboard: false, icon: L.divIcon({ className: 'px-marker', iconSize: [14, 14] }) }).addTo(map);
+  try {
+    const q = toCell(ll.lng, ll.lat), c = Math.floor(q[0]), r = Math.floor(q[1]);
+    const d = c < 0 || r < 0 || c >= cat.nx || r >= cat.ny ? cat.layers.map(() => 0) : (await ask('point', { id: cat.id, r, c })).map(v => v * FT);
+    if (seq !== ptSeq) return;
+    $('rc-sub').textContent = ll.lat.toFixed(5) + ', ' + ll.lng.toFixed(5) + ' \u00b7 ' + cat.name;
+    rc = { depths: d }; $('rc').classList.remove('hidden');
+    drawRating();
+    if (!d.some(v => v > 0)) $('rc-tip').textContent = 'Dry at every intensity';
+  } catch (e) { if (seq === ptSeq) { closeRating(); say('Could not read depths at that point: ' + e.message); } }
+}
+
+// ---- controls ----
+const ICO = { play: 'M4 2.5v11l9-5.5z', pause: 'M4 3h3.2v10H4zM8.8 3H12v10H8.8z' };
+function playIcon(on) { all('.play').forEach(b => { b.innerHTML = `<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path d="${on ? ICO.pause : ICO.play}"/></svg>`; b.setAttribute('aria-label', on ? 'Pause' : 'Play'); }); }
+function stopPlay() { clearInterval(playTimer); playTimer = null; playIcon(false); }
+function togglePlay() { if (!cat) return; if (playTimer) return stopPlay(); playIcon(true); playTimer = setInterval(() => { if (!pumping) setLevel(level + 1); }, 900); }
+
+function showDepth(v) {
+  const wet = typeof v === 'number' && v > 0;
+  $('t-depth').className = wet ? '' : 'dry';
+  $('t-depth').textContent = wet ? v.toFixed(2) + ' ft' : typeof v === 'string' ? v : 'dry';
+}
+function hover() {
+  if (!lastLL || !cat) { $('t-ll').textContent = ''; return showDepth('move over the map'); }
+  $('t-ll').textContent = lastLL.lat.toFixed(5) + ', ' + lastLL.lng.toFixed(5);
+  const d = depthAt(lastLL); showDepth(d === null ? 'loading\u2026' : d);
+}
+
+function setLevel(i) {
+  const n = cat.layers.length; level = ((i % n) + n) % n;
+  const d = cat.layers[level], inhr = d.in_hr.toFixed(2);
+  all('.lev').forEach(s => { s.value = level; s.setAttribute('aria-valuetext', inhr + ' inches per hour'); });
+  $('r-in').textContent = $('mini-in').textContent = inhr;
+  $('r-mm').textContent = (d.in_hr * 25.4).toFixed(1);
+  $('r-step').textContent = level + 1; $('r-total').textContent = n;
+  $('r-stab').textContent = d.stable === 0 ? 'unstable' : '';
+  [...$('iticks').children].forEach((t, k) => t.classList.toggle('on', k === level));
+  $('active').textContent = cat.name + ' \u00b7 ';
+  $('active').append(Object.assign(document.createElement('strong'), { textContent: inhr + ' in/hr' }));
+  showLevel(); drawRating(); hover();
+}
+
+function fit() { map.fitBounds(cat.box, { padding: [20, 20] }); }
+
+function setCatchment(c) {
+  const old = cat;
+  stopPlay(); closeRating();
+  cat = c; grid = null; document.body.classList.remove('empty'); $('drop').classList.add('hidden');
+  const nu = c.layers.filter(d => d.stable === 0).length;
+  $('m-id').textContent = c.name; $('m-f').textContent = c.file; $('m-n').textContent = c.layers.length;
+  $('m-g').textContent = c.nx + ' \u00d7 ' + c.ny + ' @ ' + c.res; $('m-p').textContent = c.crs.name;
+  $('m-u').textContent = nu; $('m-u').className = nu ? 'unst' : '';
+  $('iticks').replaceChildren(...c.layers.map(d => Object.assign(document.createElement('i'), { className: d.stable === 0 ? 'u' : '' })));
+  all('.lev').forEach(s => s.max = c.layers.length - 1);
+  if (layer) layer.remove();
+  if (!old || !map.getBounds().intersects(c.box)) fit();      // same place: keep the view, to compare files
+  layer = new DepthLayer({ className: 'depth', opacity: $('opacity').value / 100, maxZoom: 21, noWrap: true, zIndex: 10, bounds: c.box }).addTo(map);
+  // same rainfall as before if this file has it, else the middle
+  const near = old ? c.layers.findIndex(d => Math.abs(d.in_hr - old.layers[level].in_hr) < 0.005) : -1;
+  setLevel(near >= 0 ? near : Math.floor(c.layers.length / 2));
+}
+
+// ---- opening files ----
+const cats = [];
+function say(t) { $('msg').textContent = t; $('msg').classList.toggle('hidden', !t); }
+function describe(m) {
+  const crs = gridCrs(m.wkt), ll = [];
+  for (let i = 0; i <= 8; i++) for (const [a, b] of [[i / 8, 0], [i / 8, 1], [0, i / 8], [1, i / 8]])
+    ll.push(crs.p.inverse([m.x0 + (a * m.nx - 0.5) * m.dx, m.y0 + (b * m.ny - 0.5) * m.dy]));
+  if (!ll.every(p => Math.abs(p[0]) <= 180 && Math.abs(p[1]) < 86)) throw new Error('its coordinates do not match its projection');
+  const step = Math.abs(m.dx), deg = step < 0.01, res = deg ? step.toPrecision(3) + '\u00b0' : +step.toFixed(2) + ' m';
+  return { ...m, crs, res, name: m.cat ? String(m.cat) : m.file.replace(/^depth_|(_big)?\.\w+$/g, ''), box: L.latLngBounds(ll.map(p => [p[1], p[0]])),
+    layers: m.in_hr.map((v, i) => ({ in_hr: v, stable: m.stable[i] })) };
+}
+async function openFiles(list) {
+  const bad = [];
+  say(''); if (!list.length) return;
+  $('spin').classList.remove('hidden');
+  let first = null;
+  try {
+    await startWorker();
+    for (const file of list) {
+      try {
+        const c = describe(await ask('open', { file })), base = c.name + ' \u00b7 ' + c.res;
+        const n = cats.filter(d => d.base === base).length;
+        c.base = base; cats.push(c); first = first || c;
+        $('cat').add(new Option(base + (n ? ' (' + (n + 1) + ')' : ''), cats.length - 1));
+      } catch (e) { bad.push(file.name + ': ' + e.message); }
+    }
+  } catch (e) { bad.push('Could not start: ' + e.message); }
+  $('spin').classList.add('hidden');
+  $('cat').classList.toggle('hidden', cats.length < 2);
+  if (first) { $('cat').value = cats.indexOf(first); setCatchment(first); }
+  if (bad.length) say(bad.join('\n'));
+}
+
+function setSide(open) {
+  document.body.classList.toggle('collapsed', !open); $('side-toggle').setAttribute('aria-expanded', open);
+  setTimeout(() => map.invalidateSize(), 250);
+}
+
+(() => {
+  playIcon(false);
+  $('rampbar').style.background = 'linear-gradient(to right,' + RAMP.map(s => s[1] + ' ' + s[0] * 100 + '%').join(',') + ')';
+  if (innerWidth <= 700) document.body.classList.add('collapsed');
+  map = L.map('map', { maxZoom: 21, zoomControl: false, keyboard: false });
+  L.control.zoom({ position: 'topright' }).addTo(map); L.control.scale().addTo(map);
+  const esri = n => L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/' + n + '/MapServer/tile/{z}/{y}/{x}', { maxZoom: 21, maxNativeZoom: 16, attribution: '&copy; Esri' });
+  const goog = t => L.tileLayer('https://mt{s}.google.com/vt/lyrs=' + t + '&x={x}&y={y}&z={z}', { subdomains: '0123', maxZoom: 21, attribution: '&copy; Google' });
+  const bases = { 'ESRI Dark': esri('World_Dark_Gray_Base'), 'Grayscale': esri('World_Light_Gray_Base'), 'Google Aerial': goog('s'), 'Google Maps': goog('m'), 'Google Hybrid': goog('y') };
+  let base = bases['ESRI Dark'].addTo(map);
+  for (const n in bases) {
+    const bt = Object.assign(document.createElement('button'), { className: 'bm-btn' + (bases[n] === base ? ' active' : ''), textContent: n });
+    bt.onclick = () => { base.remove(); base = bases[n].addTo(map); all('.bm-btn').forEach(q => q.classList.toggle('active', q === bt)); };
+    $('bases').append(bt);
+  }
+  $('cat').onchange = e => setCatchment(cats[e.target.value]);
+  all('.lev').forEach(s => s.oninput = () => { stopPlay(); setLevel(+s.value); });
+  all('.play').forEach(b => b.onclick = togglePlay);
+  $('mindepth').oninput = e => { minFt = +e.target.value; $('r-min').textContent = minFt.toFixed(1); if (layer) layer.repaint(); drawRating(); };
+  $('opacity').oninput = e => { $('r-op').textContent = e.target.value; if (layer) layer.setOpacity(e.target.value / 100); };
+  $('nfhl-chk').onchange = e => toggleNfhl(e.target.checked);
+  $('logx').onchange = drawRating; $('rc-close').onclick = closeRating; $('zoomcat').onclick = fit;
+  $('side-toggle').onclick = () => setSide(document.body.classList.contains('collapsed'));
+  addEventListener('keydown', e => {
+    if (e.key === 'Escape') return closeRating();
+    if (!cat || /INPUT|SELECT/.test(e.target.tagName)) return;
+    if (e.key === 'ArrowRight') { stopPlay(); setLevel(level + 1); } else if (e.key === 'ArrowLeft') { stopPlay(); setLevel(level - 1); }
+  });
+  map.on('mousemove', e => { lastLL = e.latlng; hover(); });
+  map.on('mouseout', () => { lastLL = null; hover(); });
+  map.on('click', e => { if (cat) pickPoint(e.latlng); });
+  map.setView([31.3, -99.3], 6);
+  $('pick').onclick = $('add').onclick = () => $('file').click();
+  $('file').onchange = e => { openFiles([...e.target.files]); e.target.value = ''; };
+  $('msg').onclick = () => say('');
+  // drop anywhere on the page
+  let depth = 0;
+  const over = on => { $('drop').classList.toggle('over', on); $('drop').classList.toggle('hidden', !on && !!cat); };
+  const hasFiles = e => [...e.dataTransfer.types].includes('Files');
+  addEventListener('dragenter', e => { if (hasFiles(e)) { e.preventDefault(); depth++; over(true); } });
+  addEventListener('dragover', e => { if (hasFiles(e)) e.preventDefault(); });
+  addEventListener('dragleave', e => { if (hasFiles(e) && --depth <= 0) { depth = 0; over(false); } });
+  addEventListener('drop', e => { if (!hasFiles(e)) return; e.preventDefault(); depth = 0; over(false); openFiles([...e.dataTransfer.files]); });
+  map.on('zoomend', nfhlNote); nfhlNote();
+})();
+</script>
+</body>
+</html>
