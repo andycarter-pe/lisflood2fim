@@ -61,12 +61,29 @@ The result is kept with the output:
 
 Run time limits (simulated hours, a wall-clock budget, and a hard kill timeout) are set in `[lisflood_timeouts]`.
 
-## Viewing the PMTiles
-The tiles are Terrarium-encoded depth in meters (dry cells are transparent) and can be used directly in MapLibre. GDAL / QGIS cannot open raster PMTiles, so `serve_pmtiles.py` serves a folder of them as XYZ tiles:
+## Viewers
+Two browser map viewers are in `src/viewers`. Both have a slider through every rainfall intensity, the depth under the cursor, a rating curve (depth vs. rainfall intensity, with a log option) at any clicked point, a flag on unstable runs, and an optional FEMA NFHL flood zone overlay. Both need internet access for the basemap and the map libraries.
+
+| Viewer | Opens | How to start it |
+|---|---|---|
+| `view_netcdf.html` | depth netCDFs of steps 03, 04 and 05 | open the file in a browser, then drag and drop one or more `.nc` files |
+| `view_pmtiles.py` | PMTiles of step 06 | run with Python (requires the `pmtiles` package) |
+
+### NetCDF viewer
+Open `src/viewers/view_netcdf.html` in a browser; no Python or server is needed. The files are read on your computer and are not uploaded. Drop several files to switch between them, such as the healed and the upscaled depths of one catchment.
+
+### PMTiles viewer
 ```
-python src/serve_pmtiles.py -i <out_root_folder>/<catchment>/06_pmtiles -p 8000
+pip install pmtiles
+python src/viewers/view_pmtiles.py -i <out_root_folder>/<catchment>/06_pmtiles
 ```
-In QGIS, add an XYZ connection to the URL it prints, with zoom 3 to 15 and Interpretation set to "Terrarium Terrain RGB".
+The viewer opens at http://localhost:8080/ (use `-p` for another port). Use `-i <out_root_folder>` to list every catchment in that folder.
+
+### PMTiles in QGIS or a web map
+The tiles are Terrarium-encoded depth in meters (dry cells are transparent) and can be used directly in MapLibre. GDAL / QGIS cannot open raster PMTiles, but `view_pmtiles.py` also serves them as XYZ tiles. While it is running, add an XYZ connection in QGIS with zoom 3 to 15 and Interpretation set to "Terrarium Terrain RGB":
+```
+http://localhost:8080/tiles/<file name without .pmtiles>/{z}/{x}/{y}.png
+```
 
 ## Configuration
 New sections in the global config (see `config/demo_global_config.ini` for every option): `[whitebox]`, `[lisflood_timeouts]`, `[upscale]` and `[pmtiles]`, plus `num_unchecked_runs` and `accept_unstable_runs` in `[stable_run_paramters]`. `[upscale] clip_to_catchment = True` clips steps 05 and 06 to the target divide instead of the whole LISFLOOD domain (catchment plus lateral watersheds).
