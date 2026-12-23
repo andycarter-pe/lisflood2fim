@@ -4,6 +4,18 @@
 #
 # Created by: Andy Carter, PE
 # Created - 2026.02.07
+# Revised - 2026.05.08 -- adjusting Mannings n after the 'default_manning_runs' run
+# Revised - 2026.10.21 -- stability check uses rain applied (from .mass) as expected
+#                          outflow; startfile retry fixed; low-intensity fallback
+# Revised - 2026.10.24 -- run time limits from the [lisflood_timeouts] section of
+#                          the global config: cap on sim_time, wall-clock budget
+#                          per run, hard kill timeout, startfile retry mode
+# Revised - 2026.10.28 -- an unstable run is accepted (end of run used) and the
+#                          next run gets its full sim_time; min_sim_time_hr is
+#                          a floor on every run; per-intensity run log csv
+#                          (read by build_netcdf_03 into the netCDF)
+# Revised - 2026.11.22 -- ported from the huc_12 branch (run_lisflood_02_v2) to
+#                          main for NextGen catchments; logic unchanged
 # ************************************************************
 
 # ************************************************************
@@ -26,6 +38,8 @@ import warnings
 import threading
 import itertools
 import sys
+import numpy as np
+import rasterio
 # ************************************************************
 
 # -----------------
@@ -34,7 +48,10 @@ def fn_run_with_spinner(func, *args, message="Running"):
     result = {}
 
     def wrapper():
-        result["value"] = func(*args)
+        try:
+            result["value"] = func(*args)
+        except BaseException as e:
+            result["error"] = e
 
     thread = threading.Thread(target=wrapper)
     thread.start()
@@ -46,6 +63,10 @@ def fn_run_with_spinner(func, *args, message="Running"):
 
     thread.join()
     sys.stdout.write("\r" + " " * 50 + "\r")  # clear line
+
+    # re-raise anything the worker thread hit (e.g. a LISFLOOD timeout)
+    if "error" in result:
+        raise result["error"]
     return result.get("value")
 # -----------------
 
@@ -76,6 +97,14 @@ def fn_get_expected_outflow (flt_intensity, str_stream_folder, str_catchment):
 # -----------------
 def fn_get_stable_row(str_mass_balance_filepath, flt_expected_outflow, dict_all_params):
     """
+    Find the first row of a LISFLOOD .mass file where the run is at steady state.
+
+    Revised 2026.10.21 -- expected outflow is taken from the rain actually
+    applied (slope of the cumulative 'Rain-(Inf+Evap)' column) rather than
+    from the flow_points contrib_ar sum, which can double count area where
+    a stream segment is wrongly flagged as a headwater.  flt_expected_outflow
+    is only used if the rain column is missing.
+
     Returns:
         (status, result)
 
@@ -85,12 +114,14 @@ def fn_get_stable_row(str_mass_balance_filepath, flt_expected_outflow, dict_all_
             'invalid_file'  -> file unreadable or empty
             'missing_qout'  -> Qout column missing
             'no_match'      -> file read but no stable row found
+                               (result is the LAST row, so the caller can
+                               use it as a fallback)
 
         result:
-            pandas.Series (if status == 'ok')
+            pandas.Series (if status == 'ok' or 'no_match')
             None otherwise
     """
-    
+
     window = int(dict_all_params['window'])
     flt_min_Qout_ratio = float(dict_all_params['min_Qout_ratio'])
     flt_max_Qout_ratio = float(dict_all_params['max_Qout_ratio'])
@@ -100,10 +131,6 @@ def fn_get_stable_row(str_mass_balance_filepath, flt_expected_outflow, dict_all_
     if not os.path.isfile(str_mass_balance_filepath):
         return 'not_found', None
 
-    # --- invalid expected outflow ---
-    if flt_expected_outflow is None or flt_expected_outflow == 0:
-        return 'invalid_file', None
-
     # --- read file safely ---
     try:
         df_mass = pd.read_csv(
@@ -111,30 +138,41 @@ def fn_get_stable_row(str_mass_balance_filepath, flt_expected_outflow, dict_all_
             sep=r"\s+",
             header=0
         )
-    except (FileNotFoundError, pd.errors.EmptyDataError) as e:
+    except (FileNotFoundError, pd.errors.EmptyDataError, pd.errors.ParserError):
         return 'invalid_file', None
 
-
-    if df_mass.empty:
+    if df_mass.empty or len(df_mass) < 2:
         return 'invalid_file', None
 
     # --- required column ---
     if "Qout" not in df_mass.columns:
         return 'missing_qout', None
 
+    # --- expected outflow: net rain actually applied (m3/s) ---
+    str_rain_col = "Rain-(Inf+Evap)"
+    if str_rain_col in df_mass.columns:
+        df_mass["Q_expected"] = (
+            df_mass[str_rain_col].diff() / df_mass["Time"].diff()
+        ).rolling(window=window, min_periods=1).mean()
+    else:
+        if flt_expected_outflow is None or flt_expected_outflow == 0:
+            return 'invalid_file', None
+        df_mass["Q_expected"] = flt_expected_outflow
+
     # --- calculations ---
     df_mass["Qout_rel_change"] = (
         df_mass["Qout"].diff() / df_mass["Qout"].shift(1)
     )
 
+    # min_periods=window so a single early change cannot pass the test
     df_mass["Qout_rel_change_rollavg"] = (
         df_mass["Qout_rel_change"]
         .abs()
-        .rolling(window=window, min_periods=1)
+        .rolling(window=window, min_periods=window)
         .mean()
     )
 
-    df_mass["Qout_ratio"] = df_mass["Qout"] / flt_expected_outflow
+    df_mass["Qout_ratio"] = df_mass["Qout"] / df_mass["Q_expected"]
 
     # --- stability mask ---
     mask = (
@@ -148,7 +186,48 @@ def fn_get_stable_row(str_mass_balance_filepath, flt_expected_outflow, dict_all_
     if not matches.empty:
         return 'ok', matches.iloc[0]
 
-    return 'no_match', None
+    return 'no_match', df_mass.iloc[-1]
+# -----------------
+
+
+# -----------------
+def fn_get_final_qout_ratio(str_mass_balance_filepath, int_window):
+    # Qout / rain applied at the end of the run (the time of the saved depth grid)
+    try:
+        df_mass = pd.read_csv(str_mass_balance_filepath, sep=r"\s+", header=0)
+        flt_q_expected = (
+            df_mass["Rain-(Inf+Evap)"].diff() / df_mass["Time"].diff()
+        ).rolling(window=int_window, min_periods=1).mean().iloc[-1]
+        return float(df_mass["Qout"].iloc[-1] / flt_q_expected)
+    except Exception:
+        return float('nan')
+# -----------------
+
+
+# -----------------
+def fn_write_run_log(list_run_log, str_run_log_filepath):
+    # one row per accepted run; rewritten after each run so a series that
+    # stops early still has a log for the layers it made
+    pd.DataFrame(list_run_log).to_csv(str_run_log_filepath, index=False)
+# -----------------
+
+
+# -----------------
+def fn_run_par_file(str_lisflood_folder, str_par_file_to_run, str_run_label, str_message,
+                    flt_timeout_sec=None):
+    flt_loop_time = fn_run_with_spinner(
+        fn_run_docker_lisflood,
+        str_lisflood_folder,
+        str_par_file_to_run,
+        flt_timeout_sec,
+        message=f"     -- {str_run_label} {str_message} LISFLOOD"
+    )
+
+    print(
+        f"     -- {str_run_label} Run {str_par_file_to_run[:-4]} "
+        f"completed in {flt_loop_time} seconds"
+    )
+    return flt_loop_time
 # -----------------
 
 
@@ -237,7 +316,14 @@ def fn_prep_next_par_file(next_row,
 
 
 # --------------------
-def fn_run_docker_lisflood(str_lisflood_folder, str_par_file_to_run):
+class LisfloodTimeout(Exception):
+    """LISFLOOD was killed for passing the hard wall-clock timeout."""
+    pass
+# --------------------
+
+
+# --------------------
+def fn_run_docker_lisflood(str_lisflood_folder, str_par_file_to_run, flt_timeout_sec=None):
     
     '''
     str_docker_string = "lisflood-fp:augmented"
@@ -257,12 +343,20 @@ def fn_run_docker_lisflood(str_lisflood_folder, str_par_file_to_run):
         "lisflood", str_par_file_to_run,
     ]
 
-    result = subprocess.run(
-        cmd,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    # flt_timeout_sec of None or 0 = no limit.  On a timeout subprocess.run
+    # kills LISFLOOD; no depth grid (.wd) is written for that run.
+    flt_start = time.time()
+    try:
+        result = subprocess.run(
+            cmd,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=flt_timeout_sec if flt_timeout_sec else None,
+        )
+    except subprocess.TimeoutExpired:
+        raise LisfloodTimeout(
+            f"{str_par_file_to_run[:-4]} killed after {flt_timeout_sec / 60:.0f} minutes")
     
     stdout = result.stdout  # or paste the string here
 
@@ -270,7 +364,8 @@ def fn_run_docker_lisflood(str_lisflood_folder, str_par_file_to_run):
     if match:
         flt_loop_time = round(float(match.group(1)))
     else:
-        flt_loop_time = None
+        # fall back to the measured wall-clock time
+        flt_loop_time = round(time.time() - flt_start)
 
     return(flt_loop_time)
 # --------------------
@@ -315,16 +410,34 @@ def fn_prep_next_paramter_file(row,
                                next_row,
                                ps_first_stable_row,
                                str_lisflood_folder,
-                               b_use_startfile):
+                               b_use_startfile,
+                               int_buffer_sec=5400,
+                               int_max_sim_time_sec=None,
+                               int_min_sim_time_sec=0,
+                               b_prev_unstable=False):
 
     flt_time_to_stable = ps_first_stable_row['Time']
     # Round flt_time_to_stable to nearest integer
     int_time_to_stable = int(flt_time_to_stable // 1 )
     
-    # addiing an additional hour
-    # TODO -- 2026.01.31 -- a buffer for stabilization
-    # Revised to longer -- 2026.03.06
-    int_time_to_stable += 5400 # adding and additional 1.5 hours (this is in seconds)
+    # buffer for stabilization (was a hard coded 5400 s / 1.5 hours)
+    # Revised 2026.10.24 -- from [lisflood_timeouts] stable_buffer_hr
+    int_time_to_stable += int_buffer_sec
+
+    # Revised 2026.10.28 -- a run that never passed the stability check gives
+    # no time to stable, so the next run gets its own full sim_time
+    if b_prev_unstable and next_row is not None:
+        int_time_to_stable = int(fn_get_par_sim_time(next_row['filepath']))
+
+    # floor: an early (marginal) pass on the stability check must not leave
+    # the next run too short to settle
+    if int_min_sim_time_sec:
+        int_time_to_stable = max(int_time_to_stable, int(int_min_sim_time_sec))
+
+    # cap the sim_time; without this an unstable run (which falls back to its
+    # last row) makes every later run 1.5 hours longer than the one before
+    if int_max_sim_time_sec:
+        int_time_to_stable = min(int_time_to_stable, int(int_max_sim_time_sec))
 
     df_par = pd.read_csv(
         row['filepath'],
@@ -393,6 +506,31 @@ def fn_prep_next_paramter_file(row,
         return None
 # --------------------------
 
+# --------------------------
+def fn_get_par_sim_time(str_par_filepath):
+    df_par = pd.read_csv(str_par_filepath, sep=r"\s+", header=None, comment="#")
+    return float(dict(zip(df_par[0], df_par[1]))['sim_time'])
+# --------------------------
+
+
+# --------------------------
+def fn_set_par_sim_time(str_par_filepath, int_sim_time):
+    # set sim_time and saveint (output only at the end of the run)
+    df_par = pd.read_csv(str_par_filepath, sep=r"\s+", header=None, comment="#")
+    dict_parameters = dict(zip(df_par[0], df_par[1]))
+    dict_parameters['sim_time'] = str(int(int_sim_time))
+    dict_parameters['saveint'] = f"{float(int(int_sim_time))}"
+
+    int_allign = 24 # character spacing
+    with open(str_par_filepath, "w") as f:
+        for key, value in dict_parameters.items():
+            if value is None or (isinstance(value, float) and math.isnan(value)):
+                f.write(f"{key:<{int_allign}}\n")
+            else:
+                f.write(f"{key:<{int_allign}}{value}\n")
+# --------------------------
+
+
 # ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 def is_valid_file(parser, arg):
     if not os.path.exists(arg):
@@ -415,6 +553,75 @@ def fn_str_to_bool(value):
     else:
         raise argparse.ArgumentTypeError(f"Boolean value expected. Got '{value}'.")
 # ----------------
+
+
+
+# ----------------------
+def fn_create_modified_mannings(
+    str_lisflood_folder,
+    str_run_name_nth,
+    str_mannings_asc,
+    flt_fpfric,
+    flt_depth_thresh=0.001):
+    """
+    After the Nth default-Manning run completes, read that run's depth
+    output (.wd), identify wet cells (depth > flt_depth_thresh), and
+    overwrite those cells in the Manning's n ASC with flt_fpfric.
+
+    Saves the modified raster as 'manningsn_modified.asc' in
+    str_lisflood_folder and returns the filename.
+
+    Parameters
+    ----------
+    str_lisflood_folder : str   - path to 02_lisflood_input folder
+    str_run_name_nth    : str   - dirroot value of the Nth run (e.g. 'cat-2420542_5p9mm')
+    str_mannings_asc    : str   - filename of the original Manning's n ASC
+    flt_fpfric          : float - uniform Manning's n value to assign to wet cells
+    flt_depth_thresh    : float - minimum depth (m) to consider a cell wet
+    """
+    # --- Locate the depth output file from the Nth run ---
+    str_wd_filename = str_run_name_nth + "-0001.wd"
+    str_wd_path = os.path.join(str_lisflood_folder, str_run_name_nth, str_wd_filename)
+
+    if not os.path.isfile(str_wd_path):
+        raise FileNotFoundError(
+            f"Depth output not found for Nth Manning run: {str_wd_path}")
+
+    str_mannings_path = os.path.join(str_lisflood_folder, str_mannings_asc)
+    str_modified_name = "manningsn_modified.asc"
+    str_modified_path = os.path.join(str_lisflood_folder, str_modified_name)
+
+    # --- Read depth raster ---
+    with rasterio.open(str_wd_path) as src_wd:
+        arr_depth  = src_wd.read(1)
+        wd_nodata  = src_wd.nodata
+        wd_profile = src_wd.profile
+
+    # --- Read Manning's n raster ---
+    with rasterio.open(str_mannings_path) as src_mn:
+        arr_mannings  = src_mn.read(1).astype(np.float32)
+        mn_nodata     = src_mn.nodata
+        mn_profile    = src_mn.profile
+
+    # --- Build wet mask ---
+    if wd_nodata is not None:
+        valid_depth = arr_depth != wd_nodata
+    else:
+        valid_depth = ~np.isnan(arr_depth)
+
+    wet_mask = valid_depth & (arr_depth > flt_depth_thresh)
+
+    # --- Overwrite wet cells with fpfric ---
+    arr_modified = arr_mannings.copy()
+    arr_modified[wet_mask] = flt_fpfric
+
+    # --- Write modified ASC ---
+    with rasterio.open(str_modified_path, 'w', **mn_profile) as dst:
+        dst.write(arr_modified, 1)
+
+    n_wet = int(wet_mask.sum())
+    return str_modified_name, n_wet
+# ----------------------
 
 
 # .........................................................
@@ -450,11 +657,18 @@ def fn_run_lisflood_02(
     global_config.read(str_global_config_file_path)
 
     global_section_schema = {
+        'lisflood_settings': [
+            'fpfric',
+            'default_manning_runs',
+            'depththresh',
+        ],
         'stable_run_paramters': [
             'window',
             'min_Qout_ratio',
             'max_Qout_ratio',
-            'max_rolling_avg_stability'
+            'max_rolling_avg_stability',
+            'num_unchecked_runs',
+            'accept_unstable_runs'
         ]
     }
 
@@ -501,6 +715,23 @@ def fn_run_lisflood_02(
         **dict_local_params
     }
 
+    # ---- run time limits (optional section; defaults keep the old behavior) ----
+    # Added 2026.10.24
+    flt_max_sim_time_hr   = global_config.getfloat('lisflood_timeouts', 'max_sim_time_hr', fallback=0.0)
+    flt_min_sim_time_hr   = global_config.getfloat('lisflood_timeouts', 'min_sim_time_hr', fallback=0.0)
+    flt_stable_buffer_hr  = global_config.getfloat('lisflood_timeouts', 'stable_buffer_hr', fallback=1.5)
+    flt_max_run_wall_min  = global_config.getfloat('lisflood_timeouts', 'max_run_wall_min', fallback=0.0)
+    flt_hard_timeout_min  = global_config.getfloat('lisflood_timeouts', 'hard_timeout_min', fallback=0.0)
+    str_startfile_mode    = global_config.get('lisflood_timeouts', 'startfile_mode', fallback='retry').strip().lower()
+
+    if str_startfile_mode not in ('retry', 'always', 'never'):
+        raise ValueError(f"[lisflood_timeouts] startfile_mode must be retry, always or never; got '{str_startfile_mode}'")
+
+    int_max_sim_time_sec = int(flt_max_sim_time_hr * 3600)   # 0 = no cap
+    int_min_sim_time_sec = int(flt_min_sim_time_hr * 3600)
+    int_buffer_sec       = int(flt_stable_buffer_hr * 3600)
+    flt_hard_timeout_sec = flt_hard_timeout_min * 60          # 0 = no limit
+
 
     # *************
     # For testing and recomputing
@@ -540,6 +771,13 @@ def fn_run_lisflood_02(
     
     str_num_runs = str(len(df_parameter_files))
     str_run_label = f"1 of {str_num_runs}: "
+
+    # per run (par file name): sim_time used, startfile used -- for the run log
+    dict_run_extra = {}
+    list_run_log = []
+    str_run_log_filepath = os.path.join(str_lisflood_folder, f"{str_catchment}_run_log.csv")
+    if os.path.isfile(str_run_log_filepath):
+        os.remove(str_run_log_filepath)
     
     if b_run_first_run:
         # --- First Run --- This is the lowest rainfall
@@ -549,20 +787,39 @@ def fn_run_lisflood_02(
         # Run the first model to the full time duration
         str_par_file_to_run = os.path.basename(df_parameter_files.iloc[0]['filepath'])
 
-        flt_loop_time = fn_run_with_spinner(
-            fn_run_docker_lisflood,
-            str_lisflood_folder,
-            str_par_file_to_run,
-            message=f"     -- {str_run_label} Running Initial LISFLOOD"
-        )
+        # cap the first run's sim_time too
+        flt_first_sim_time = fn_get_par_sim_time(str_par_file_to_run)
+        if int_max_sim_time_sec and flt_first_sim_time > int_max_sim_time_sec:
+            fn_set_par_sim_time(str_par_file_to_run, int_max_sim_time_sec)
+            flt_first_sim_time = int_max_sim_time_sec
+
+        try:
+            flt_loop_time = fn_run_with_spinner(
+                fn_run_docker_lisflood,
+                str_lisflood_folder,
+                str_par_file_to_run,
+                flt_hard_timeout_sec,
+                message=f"     -- {str_run_label} Running Initial LISFLOOD"
+            )
+        except LisfloodTimeout as e:
+            print(f"     -- HARD TIMEOUT: {e}; no runs completed")
+            os.chdir(str_original_cwd)
+            return
         
         print(
                         f"     -- {str_run_label} Run {str_par_file_to_run [:-4]} "
                         f"completed in {round(flt_loop_time)} seconds")
+
+        # model seconds per wall-clock second, used for the wall-clock budget
+        flt_sim_speed = flt_first_sim_time / max(flt_loop_time, 1)
+        dict_run_extra[str_par_file_to_run] = {'sim_time_s': flt_first_sim_time, 'startfile': ''}
+    else:
+        flt_sim_speed = None
     
     
     
-    b_use_startfile = False
+    # 'always' starts every run after the first from the previous run's depths
+    b_use_startfile = (str_startfile_mode == 'always')
 
     # compute addtional cols in dataframe
     df_parameter_files[
@@ -577,114 +834,248 @@ def fn_run_lisflood_02(
         )
     )
 
-    # Model will run in series until str_stable_row_status is not 'ok'
-    # This will likely be a return of 'no_match' and will require the addition of a startfile
-    # Other than 'ok' or 'not_found' for str_stable_row_status is not good
-    
+    # Model runs in series, lowest intensity first.  For each run:
+    #   1. 'ok'       -> use the first stable row to prep the next run
+    #   2. not 'ok'   -> if a startfile has not been tried yet, re-run this
+    #                    intensity with the previous run's depths as a startfile
+    #                    and check again.  All later runs then use a startfile.
+    #   3. still not  -> for the first 'num_unchecked_runs' runs, accept the
+    #                    last row of the mass file (logged as a warning) and keep
+    #                    going; otherwise stop.
+    # Each run's sim_time is the stable time + stable_buffer_hr, capped at
+    # max_sim_time_hr and at what fits in max_run_wall_min (from the speed of
+    # the last run), but not below min_sim_time_hr.  A run that passes
+    # hard_timeout_min is killed and the series stops there.
+
+    # Manning's roughness transition settings
+    int_default_manning_runs = int(dict_all_params['default_manning_runs'])
+    flt_fpfric               = float(dict_all_params['fpfric'])
+    flt_depththresh          = float(dict_all_params['depththresh'])
+
+    str_unchecked = dict_all_params.get('num_unchecked_runs', '')
+    int_num_unchecked_runs = int(str_unchecked) if str_unchecked != '' else 3
+
+    # Added 2026.10.28 -- True: any run that does not pass the stability check
+    # is accepted (end of run used, flagged in the run log); False: only the
+    # first 'num_unchecked_runs' are, and an unstable run after them stops the series
+    str_accept_unstable = dict_all_params.get('accept_unstable_runs', '')
+    b_accept_unstable = fn_str_to_bool(str_accept_unstable) if str_accept_unstable != '' else True
+
+    str_mannings_asc_original = None
+    str_mannings_modified     = None
+    b_mannings_modified       = False
+
+    row_prev = None
+    ps_prev_stable_row = None
+    b_prev_unstable = False
+    list_fallback_runs = []
+    list_capped_runs = []
+
+    # -----
+    def fn_sim_time_cap():
+        # tightest of max_sim_time_hr and the wall-clock budget; None = no cap
+        list_caps = []
+        if int_max_sim_time_sec:
+            list_caps.append(int_max_sim_time_sec)
+        if flt_max_run_wall_min and flt_sim_speed:
+            # 0.9 = margin, as runs slow down as more cells get wet
+            list_caps.append(int(flt_sim_speed * flt_max_run_wall_min * 60 * 0.9))
+        if not list_caps:
+            return None
+        return max(min(list_caps), int_min_sim_time_sec)
+    # -----
+
+    # -----
+    def fn_run_capped(str_par_file, str_label, str_message, int_cap):
+        # run one .par file; update the speed estimate; note capped runs
+        nonlocal flt_sim_speed
+        flt_sim_time = fn_get_par_sim_time(str_par_file)
+        if int_cap is not None and flt_sim_time >= int_cap and str_par_file[:-4] not in list_capped_runs:
+            list_capped_runs.append(str_par_file[:-4])
+        df_par = pd.read_csv(str_par_file, sep=r"\s+", header=None, comment="#")
+        str_startfile = dict(zip(df_par[0], df_par[1])).get('startfile', '')
+        dict_run_extra[str_par_file] = {
+            'sim_time_s': flt_sim_time,
+            'startfile': '' if not isinstance(str_startfile, str) else str_startfile}
+        flt_loop = fn_run_par_file(str_lisflood_folder, str_par_file, str_label,
+                                   str_message, flt_hard_timeout_sec)
+        flt_sim_speed = flt_sim_time / max(flt_loop, 1)
+    # -----
+
     for index, row in df_parameter_files.iterrows():
-        if index >= int_process_row_index:
-    
-            str_run = int(index + 2)
-            str_run_label = f"{str_run} of {str_num_runs}: "
-            
-            #print(row['parameter_file'][:-4])
-    
+        if index < int_process_row_index:
+            continue
+
+        str_run = int(index + 2)
+        str_run_label = f"{str_run} of {str_num_runs}: "
+
+        str_stable_row_status, ps_first_stable_row = fn_get_stable_row(
+            row['mass_balance_filepath'],
+            row['expected_outflow'],
+            dict_all_params
+        )
+
+        # --- retry this intensity with a startfile from the previous run ---
+        if (str_stable_row_status != 'ok'
+                and str_startfile_mode == 'retry'
+                and not b_use_startfile
+                and row_prev is not None):
+
+            print(f"     -- Stable Run not found: {row['parameter_file'][:-4]} "
+                  f"Status: {str_stable_row_status} -- retrying with startfile")
+
+            b_use_startfile = True
+
+            int_cap = fn_sim_time_cap()
+            str_par_file_to_run = fn_prep_next_paramter_file(row_prev,
+                                                             row,
+                                                             ps_prev_stable_row,
+                                                             str_lisflood_folder,
+                                                             b_use_startfile,
+                                                             int_buffer_sec,
+                                                             int_cap,
+                                                             int_min_sim_time_sec,
+                                                             b_prev_unstable)
+
+            try:
+                fn_run_capped(str_par_file_to_run,
+                              f"{int(index + 1)} of {str_num_runs}: ",
+                              f"Re-running {row['parameter_file'][:-4]} (startfile)",
+                              int_cap)
+            except LisfloodTimeout as e:
+                # the first attempt's depth grid is kept, but its .mass file
+                # was overwritten by the killed retry, so stop here
+                print(f"     -- HARD TIMEOUT: {e}; stopping the series here")
+                break
+
             str_stable_row_status, ps_first_stable_row = fn_get_stable_row(
                 row['mass_balance_filepath'],
                 row['expected_outflow'],
                 dict_all_params
             )
-    
-            #print(str_stable_row_status)
-    
-            if str_stable_row_status != 'ok':
-                # something went wrong with this steps run
-                #print(str_stable_row_status)
-                print(f"     -- Stable Run not found: {row['parameter_file'][:-4]} Status: {str_stable_row_status}")
+
+        # --- fallback: accept the end of the run, flagged as unstable ---
+        b_unstable = False
+        if (str_stable_row_status == 'no_match'
+                and (b_accept_unstable or index < int_num_unchecked_runs)):
+
+            print(f"     -- WARNING: {row['parameter_file'][:-4]} did not meet the "
+                  f"stability check; using final time {ps_first_stable_row['Time']:.0f} s")
+            list_fallback_runs.append(row['parameter_file'][:-4])
+            str_stable_row_status = 'ok'
+            b_unstable = True
+
+        if str_stable_row_status != 'ok':
+            print(f"     -- Stable Run not found: {row['parameter_file'][:-4]} Status: {str_stable_row_status}")
+            break
+
+        # --- run log (one row per depth layer) ---
+        dict_extra = dict_run_extra.get(row['parameter_file'], {})
+        list_run_log.append({
+            'intensity': round(float(row['intensity']), 1),
+            'run_name': row['parameter_file'][:-4],
+            'stable': 0 if b_unstable else 1,
+            'time_to_stable_s': float('nan') if b_unstable else float(ps_first_stable_row['Time']),
+            'sim_time_s': dict_extra.get('sim_time_s', float('nan')),
+            'qout_ratio_final': round(fn_get_final_qout_ratio(row['mass_balance_filepath'],
+                                                              int(dict_all_params['window'])), 4),
+            'startfile': dict_extra.get('startfile', ''),
+        })
+        fn_write_run_log(list_run_log, str_run_log_filepath)
+
+        # -------------------------------------------------------
+        # Manning's transition: after the Nth default-Manning run,
+        # build the modified roughness file and patch remaining .par
+        # -------------------------------------------------------
+        if (not b_mannings_modified
+                and index == int_default_manning_runs - 1):
+
+            # Find the original manningfile name from a post-Nth .par
+            next_check = fn_get_next_intensity_row(df_parameter_files, row['intensity'])
+            if next_check is not None:
+                df_check = pd.read_csv(
+                    next_check['filepath'],
+                    sep=r"\s+", header=None, comment="#"
+                )
+                dict_check = dict(zip(df_check[0], df_check[1]))
+                str_mannings_asc_original = dict_check.get('manningfile', None)
+
+            if str_mannings_asc_original is not None:
+                # dirroot of the current (Nth) run is the run_name
+                df_nth = pd.read_csv(
+                    row['filepath'],
+                    sep=r"\s+", header=None, comment="#"
+                )
+                str_nth_dirroot = dict(zip(df_nth[0], df_nth[1])).get('dirroot', '')
+
+                if b_print_output:
+                    print(f"       -- Manning\'s transition: modifying {str_mannings_asc_original} "
+                          f"using wet cells from run '{str_nth_dirroot}'")
+
+                str_mannings_modified, n_wet = fn_create_modified_mannings(
+                    str_lisflood_folder  = str_lisflood_folder,
+                    str_run_name_nth     = str_nth_dirroot,
+                    str_mannings_asc     = str_mannings_asc_original,
+                    flt_fpfric           = flt_fpfric,
+                    flt_depth_thresh     = flt_depththresh
+                )
+
+                if b_print_output:
+                    print(f"       -- {n_wet} wet cells set to fpfric={flt_fpfric}")
+                    print(f"       -- Modified Manning\'s written: {str_mannings_modified}")
+
+                # Patch all remaining .par files to use the modified ASC
+                int_allign = 24
+                for patch_idx, patch_row in df_parameter_files.iterrows():
+                    if patch_idx > int_default_manning_runs - 1:
+                        df_patch = pd.read_csv(
+                            patch_row['filepath'],
+                            sep=r"\s+", header=None, comment="#"
+                        )
+                        dict_patch = dict(zip(df_patch[0], df_patch[1]))
+                        if 'manningfile' in dict_patch:
+                            dict_patch['manningfile'] = str_mannings_modified
+                            with open(patch_row['filepath'], 'w') as f:
+                                for key, value in dict_patch.items():
+                                    if value is None or (isinstance(value, float) and math.isnan(value)):
+                                        f.write(f"{key:<{int_allign}}\n")
+                                    else:
+                                        f.write(f"{key:<{int_allign}}{value}\n")
+
+                b_mannings_modified = True
+
+        # next parameter file in sequence
+        next_row = fn_get_next_intensity_row(df_parameter_files, row['intensity'])
+
+        int_cap = fn_sim_time_cap()
+        str_par_file_to_run = fn_prep_next_paramter_file(row,
+                                                         next_row,
+                                                         ps_first_stable_row,
+                                                         str_lisflood_folder,
+                                                         b_use_startfile,
+                                                         int_buffer_sec,
+                                                         int_cap,
+                                                         int_min_sim_time_sec,
+                                                         b_unstable)
+
+        if str_par_file_to_run is not None:
+            try:
+                fn_run_capped(str_par_file_to_run, str_run_label,
+                              f"Running {next_row['parameter_file'][:-4]}",
+                              int_cap)
+            except LisfloodTimeout as e:
+                print(f"     -- HARD TIMEOUT: {e}; stopping the series here")
                 break
-            else:
-                # the current run was stable... prepare the next run without the introduction of a startfile
-                # revise the next row's parameter file
-    
-                # next parameter file in sequence
-                next_row = fn_get_next_intensity_row(df_parameter_files, row['intensity'])
-    
-                ##need row, next_row and ps_first_stable_row
-                str_par_file_to_run = fn_prep_next_paramter_file(row,
-                                                                 next_row,
-                                                                 ps_first_stable_row,
-                                                                 str_lisflood_folder,
-                                                                 b_use_startfile)
-    
-                if str_par_file_to_run is not None:
-                    # run the Docker container of lisflood-fp
 
-                    flt_loop_time = fn_run_with_spinner(
-                        fn_run_docker_lisflood,
-                        str_lisflood_folder,
-                        str_par_file_to_run,
-                        message=f"     -- {str_run_label} Running {next_row['parameter_file'][:-4]} LISFLOOD"
-                    )
-                    
-                    print(
-                        f"     -- {str_run_label} Run {next_row['parameter_file'][:-4]} "
-                        f"completed in {round(flt_loop_time)} seconds"
-                    )
+        row_prev = row
+        ps_prev_stable_row = ps_first_stable_row
+        b_prev_unstable = b_unstable
 
-    # Stable run wasn't found... if it is 'no_match' try to run with using the last
-    # runs stable output at a startfile -- making it wet before running
+    if list_fallback_runs:
+        print(f"     -- Runs accepted without passing the stability check: {', '.join(list_fallback_runs)}")
 
-    b_use_startfile = True
-    int_process_row_index = index
-    
-    for index, row in df_parameter_files.iterrows():
-        if index >= int_process_row_index:
-    
-            str_run = int(index + 2)
-            str_run_label = f"{str_run} of {str_num_runs}: "
-            
-            #print(row['parameter_file'][:-4])
-    
-            str_stable_row_status, ps_first_stable_row = fn_get_stable_row(
-                row['mass_balance_filepath'],
-                row['expected_outflow'],
-                dict_all_params
-            )
-    
-            #print(str_stable_row_status)
-    
-            if str_stable_row_status != 'ok':
-                # something went wrong with this steps run
-                print(f"     -- Stable Run not found: {row['parameter_file'][:-4]} Status: {str_stable_row_status}")
-                break
-            else:
-                # the current run was stable... prepare the next run with the introduction of a startfile
-                # revise the next row's parameter file
-    
-                # next parameter file in sequence
-                next_row = fn_get_next_intensity_row(df_parameter_files, row['intensity'])
-    
-                ##need row, next_row and ps_first_stable_row
-                str_par_file_to_run = fn_prep_next_paramter_file(row,
-                                                                 next_row,
-                                                                 ps_first_stable_row,
-                                                                 str_lisflood_folder,
-                                                                 b_use_startfile)
-    
-                if str_par_file_to_run is not None:
-                    # run the Docker container of lisflood-fp
-
-                    flt_loop_time = fn_run_with_spinner(
-                        fn_run_docker_lisflood,
-                        str_lisflood_folder,
-                        str_par_file_to_run,
-                        message=f"     -- {str_run_label} Running {next_row['parameter_file'][:-4]} LISFLOOD"
-                    )
-                    
-                    print(
-                        f"     -- {str_run_label} Run {next_row['parameter_file'][:-4]} "
-                        f"completed in {round(flt_loop_time)} seconds"
-                    )
+    if list_capped_runs:
+        print(f"     -- Runs shortened by [lisflood_timeouts] limits: {', '.join(list_capped_runs)}")
 
     os.chdir(str_original_cwd)
 # .........................................................
@@ -700,14 +1091,16 @@ if __name__ == '__main__':
     parser.add_argument('-g',
                         dest = "str_global_config_file_path",
                         help=r'REQUIRED: Global configuration filepath Example:C:\Users\civil\dev\lisflood2fim\config\global_config.ini',
-                        required=True,
+                        required=False,
+                        default='/app/lisflood2fim/config/demo_global_config.ini',
                         metavar='FILE',
                         type=lambda x: is_valid_file(parser, x))
     
     parser.add_argument('-c',
                         dest = "str_local_config_file_path",
                         help=r'REQUIRED: Global configuration filepath Example:C:\Users\civil\dev\lisflood2fim\config\local_config.ini',
-                        required=True,
+                        required=False,
+                        default='/app/lisflood2fim/config/demo_local_config.ini',
                         metavar='FILE',
                         type=lambda x: is_valid_file(parser, x))
     
@@ -731,4 +1124,3 @@ if __name__ == '__main__':
     time_pass = datetime.timedelta(seconds=flt_time_pass)
     
     print('Compute Time: ' + str(time_pass))
- #~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
